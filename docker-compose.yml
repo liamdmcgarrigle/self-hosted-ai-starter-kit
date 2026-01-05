@@ -3,6 +3,7 @@ volumes:
   postgres_storage:
   ollama_storage:
   qdrant_storage:
+  seaweedfs_data:
 
 networks:
   demo:
@@ -65,6 +66,85 @@ services:
       timeout: 5s
       retries: 10
 
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: seaweedfs
+    hostname: seaweedfs
+    networks: ['demo']
+    restart: unless-stopped
+    ports:
+      - 8333:8333
+    volumes:
+      - seaweedfs_data:/data
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        mkdir -p /etc/seaweedfs
+        echo '{
+          "identities": [
+            {
+              "name": "anonymous",
+              "actions": [
+                "Read:public"
+              ]
+            },
+            {
+              "name": "admin",
+              "credentials": [
+                {
+                  "accessKey": "admin",
+                  "secretKey": "cmVtYXJrYWJsZXB1cGlsc25ha2VtZWx0ZWRzdXJmYWNlbGFib3JkcmllZHRocm91Z2hvdXRyZWNhbGxjYXRjaA=="
+                }
+              ],
+              "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+            }
+          ]
+        }' > /etc/seaweedfs/s3.json
+        weed server -s3 -dir=/data -s3.config=/etc/seaweedfs/s3.json -volume.max=0 -volume.fileSizeLimitMB=1024 -s3.port=8333 -s3.allowEmptyFolder=true -master.volumeSizeLimitMB=30000
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '-', 'http://127.0.0.1:9333/cluster/status']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  seaweedfs-init:
+    image: curlimages/curl:latest
+    container_name: seaweedfs-init
+    networks: ['demo']
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: sh
+    command:
+      - -c
+      - |
+        echo "Waiting for SeaweedFS filer to be ready..."
+        max_attempts=30
+        attempt=0
+        until curl -s -f http://seaweedfs:8888/ > /dev/null 2>&1; do
+          attempt=$$((attempt + 1))
+          if [ $$attempt -ge $$max_attempts ]; then
+            echo "Filer not ready after $$max_attempts attempts, giving up"
+            exit 1
+          fi
+          echo "Filer not ready, retrying in 2s... (attempt $$attempt/$$max_attempts)"
+          sleep 2
+        done
+        echo "Filer is ready!"
+        if curl -s -f -X POST http://seaweedfs:8888/buckets/private/ > /dev/null 2>&1; then
+          echo "Bucket 'private' created successfully"
+        else
+          echo "Bucket 'private' already exists"
+        fi
+        if curl -s -f -X POST http://seaweedfs:8888/buckets/public/ > /dev/null 2>&1; then
+          echo "Bucket 'public' created successfully"
+        else
+          echo "Bucket 'public' already exists"
+        fi
+
   n8n-import:
     <<: *service-n8n
     hostname: n8n-import
@@ -73,9 +153,16 @@ services:
     command:
     - "-c"
     - |
-      if [ -z "$(n8n list:workflow --onlyId)" ]; then
-        n8n import:credentials --separate --input=/demo-data/credentials && \
+      echo "Checking for existing workflows..."
+      workflows=$(n8n list:workflow --onlyId 2>&1)
+      echo "Workflow list result: [$workflows]"
+      if [ -z "$workflows" ]; then
+        echo "No workflows found, importing credentials and workflows..."
+        echo "Importing credentials from /demo-data/credentials..."
+        n8n import:credentials --separate --input=/demo-data/credentials
+        echo "Importing workflows from /demo-data/workflows..."
         n8n import:workflow --separate --input=/demo-data/workflows
+        echo "Import complete!"
       else
         echo "Workflows exist, skipping import"
       fi
@@ -83,6 +170,8 @@ services:
       - ./n8n/demo-data:/demo-data
     depends_on:
       postgres:
+        condition: service_healthy
+      seaweedfs:
         condition: service_healthy
 
   n8n:
@@ -98,6 +187,8 @@ services:
       - ./shared:/data/shared
     depends_on:
       postgres:
+        condition: service_healthy
+      seaweedfs:
         condition: service_healthy
       n8n-import:
         condition: service_completed_successfully
